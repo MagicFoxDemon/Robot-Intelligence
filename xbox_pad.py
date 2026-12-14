@@ -13,6 +13,7 @@
 #   緊急停止                   B             ○      (すぐに x=y=0, Keep 解除)
 #   'c'                        START (≡)     START  (マウス中クリックに相当)
 #   'q' 終了                   BACK (⧉)      SELECT (マウス右クリックに相当)
+#   データ録画 on/off          A             ×      (長押し．制御パネルの「データ録画」ボタンを押す)
 #   ギアを変えると短く振動する (上限・下限では長く)．現在のギアはターミナルに表示．
 #   両方つないだときは先に見つかった方を使い，抜けたらもう一方に切り替わる．
 #
@@ -81,6 +82,10 @@ SPEED_INVERT = False  # 前後が逆のときは True
 DEADZONE = {"xbox": 0.10, "ps3": 0.15}
 POLL = 0.005      # 読み取り周期 [s]
 RUMBLE = True     # ギア変更時に振動させる
+
+# データ録画ボタン (制御パネルの「データ録画」) を押すコントローラーのボタンと長押し時間 [s]．
+# 録画をやり直すと同じファイルが上書きされるので，うっかり押さないよう長押しにしている．0 で即時．
+RECORD_HOLD = 0.4
 # ============================================================
 
 # SDL が知らない機種 (互換品など) のときに使う生ジョイスティック番号．
@@ -88,8 +93,8 @@ RUMBLE = True     # ギア変更時に振動させる
 # (deepl-ssr/ps34flying1.py が使っている番号: 右スティック=軸3,4  L3=11  R3=12 と同じ)．
 # 十字キーは hat があれば hat，なければ LEFT/RIGHT のボタン番号．
 RAW = {
-    "xbox": dict(LY=1, RX=3, B=1, Y=3, LB=4, RB=5, BACK=6, START=7, LEFT=None, RIGHT=None),
-    "ps3":  dict(LY=1, RX=3, B=1, Y=2, LB=4, RB=5, BACK=8, START=9, LEFT=15, RIGHT=16),
+    "xbox": dict(LY=1, RX=3, A=0, B=1, Y=3, LB=4, RB=5, BACK=6, START=7, LEFT=None, RIGHT=None),
+    "ps3":  dict(LY=1, RX=3, A=0, B=1, Y=2, LB=4, RB=5, BACK=8, START=9, LEFT=15, RIGHT=16),
 }
 # 名前にこれが含まれていれば PS3 として扱う (小文字で比較)
 PS3_NAMES = ("ps3", "playstation(r)3", "playstation 3", "sixaxis", "dualshock 3",
@@ -208,6 +213,9 @@ class XboxPad():
         self.available = pygame is not None
         self._alive = False
         self._iid = None    # 使っている機器の instance id (抜けたかの判定用)
+        self._record_req = False   # データ録画ボタンを押す要求 (Tk 側が take_record_request で受け取る)
+        self._a_since = None       # 録画ボタンを押し始めた時刻
+        self._a_fired = False      # この押下ですでに要求を出したか
         self._lock = threading.Lock()
 
     def start(self):
@@ -266,6 +274,7 @@ class XboxPad():
             ly = dev.get_axis(C.CONTROLLER_AXIS_LEFTY) / 32767.0
             rx = dev.get_axis(C.CONTROLLER_AXIS_RIGHTX) / 32767.0
             btn = dict(
+                A=dev.get_button(C.CONTROLLER_BUTTON_A),
                 B=dev.get_button(C.CONTROLLER_BUTTON_B),
                 Y=dev.get_button(C.CONTROLLER_BUTTON_Y),
                 BACK=dev.get_button(C.CONTROLLER_BUTTON_BACK),
@@ -280,7 +289,7 @@ class XboxPad():
             b = lambda i: dev.get_button(i) if i is not None and i < nb else 0
             ly = dev.get_axis(m["LY"])
             rx = dev.get_axis(m["RX"])
-            btn = {k: b(m[k]) for k in ("B", "Y", "BACK", "START", "LB", "RB", "LEFT", "RIGHT")}
+            btn = {k: b(m[k]) for k in ("A", "B", "Y", "BACK", "START", "LB", "RB", "LEFT", "RIGHT")}
             if dev.get_numhats() > 0:
                 hx = dev.get_hat(0)[0]
                 btn["LEFT"] = btn["LEFT"] or (1 if hx < 0 else 0)
@@ -365,6 +374,16 @@ class XboxPad():
                         shifted = self.feel.shift_turn(+1)
                     if down("LEFT"):
                         shifted = self.feel.shift_turn(-1)
+                    record = False
+                    if btn.get("A"):
+                        if self._a_since is None:
+                            self._a_since, self._a_fired = now, False
+                        if not self._a_fired and now - self._a_since >= RECORD_HOLD:
+                            self._a_fired = True
+                            self._record_req = True
+                            record = True
+                    else:
+                        self._a_since = None
                     if btn["B"]:
                         self.keep = False
                         self.feel.stop()
@@ -378,6 +397,13 @@ class XboxPad():
                 if shifted is not None:
                     self._rumble(opened[1], shifted)
                     self._show_gear()
+                if record:
+                    print("xbox_pad: データ録画ボタン")
+                    if RUMBLE and hasattr(opened[1], "rumble"):
+                        try:
+                            opened[1].rumble(0.7, 0.7, 250)
+                        except Exception:
+                            pass
                 prev = btn
             except Exception:
                 print("xbox_pad: 切断されました．停止値を送ります．")
@@ -401,6 +427,13 @@ class XboxPad():
             self.key = None
             return self.x, self.y, self.run, k
 
+    def take_record_request(self):
+        """データ録画ボタンの要求があれば True を返して消す．"""
+        with self._lock:
+            r = self._record_req
+            self._record_req = False
+            return r
+
     def reset(self):
         with self._lock:
             self.keep = False
@@ -408,6 +441,7 @@ class XboxPad():
             self.x = self.y = 0.0
             self.run = 1
             self.key = None
+            self._record_req = False
 
 
 _shared = None
